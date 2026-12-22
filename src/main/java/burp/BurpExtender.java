@@ -8,24 +8,29 @@ import java.awt.datatransfer.*;
 import java.awt.event.*;
 import java.util.*;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 
 /**
  * Burp Request Anonymizer 
  *
- * Developed by Dimitris Vagiakakos @sv1sjp
+ * Developed by Dimitris Vagiakakos @sv1sjp - TuxHouse EU
  * https://www.tuxhouse.eu
  *
  *A Burp Suite extension that automatically redacts **PII, credentials, and sensitive identifiers** from HTTP traffic.   
  */
 public class BurpExtender implements IBurpExtender, IContextMenuFactory {
 
-    private static final String VERSION       = "1.0.3";
+    private static final String VERSION       = "1.0.5";
     private static final String EXTENSION_NAME = "Burp Anonymizer";
     private static final String AUTHOR         = "Dimitris Vagiakakos @sv1sjp";
+    private static final String ORGANIZATION   = "TuxHouse EU";
     private static final String WEBSITE        = "https://www.tuxhouse.eu";
 
     private IBurpExtenderCallbacks callbacks;
     private IExtensionHelpers helpers;
+
+    /** Most recent copy job. Only accessed on the Event Dispatch Thread. */
+    private SwingWorker<String, Void> currentJob;
 
     @Override
     public void registerExtenderCallbacks(IBurpExtenderCallbacks callbacks) {
@@ -36,8 +41,8 @@ public class BurpExtender implements IBurpExtender, IContextMenuFactory {
         callbacks.printOutput("==============================================");
         callbacks.printOutput(" " + EXTENSION_NAME);
         callbacks.printOutput(" A Burp Suite extension that automatically redacts PII, credentials, and other sensitive data from HTTP traffic, enabling secure sharing of requests and responses in reports, team reviews, or AI workflows.");
-        callbacks.printOutput(" Developed by " + AUTHOR);
-        callbacks.printOutput(" " + WEBSITE);
+        callbacks.printOutput(" Developed by " + AUTHOR + " - " + ORGANIZATION);
+        callbacks.printOutput(" " + ORGANIZATION + ": " + WEBSITE);
         callbacks.printOutput(" License: GPL-3.0-only");
         callbacks.printOutput("==============================================");
         callbacks.printOutput("Loaded successfully. v" + VERSION);
@@ -64,7 +69,8 @@ public class BurpExtender implements IBurpExtender, IContextMenuFactory {
             item.addActionListener(e -> {
                 IHttpRequestResponse[] messages = invocation.getSelectedMessages();
                 if (messages != null && messages.length > 0) {
-                    handleAnonymize(messages[0]);
+                    IHttpRequestResponse message = messages[0];
+                    anonymizeAndCopy("request", () -> buildAnonymizedRequest(message));
                 }
             });
             menuItems.add(item);
@@ -73,7 +79,8 @@ public class BurpExtender implements IBurpExtender, IContextMenuFactory {
             itemResponse.addActionListener(e -> {
                 IHttpRequestResponse[] messages = invocation.getSelectedMessages();
                 if (messages != null && messages.length > 0) {
-                    handleAnonymizeResponse(messages[0]);
+                    IHttpRequestResponse message = messages[0];
+                    anonymizeAndCopy("response", () -> buildAnonymizedResponse(message));
                 }
             });
             menuItems.add(itemResponse);
@@ -82,7 +89,8 @@ public class BurpExtender implements IBurpExtender, IContextMenuFactory {
             itemBoth.addActionListener(e -> {
                 IHttpRequestResponse[] messages = invocation.getSelectedMessages();
                 if (messages != null && messages.length > 0) {
-                    handleAnonymizeBoth(messages[0]);
+                    IHttpRequestResponse message = messages[0];
+                    anonymizeAndCopy("request+response", () -> buildAnonymizedBoth(message));
                 }
             });
             menuItems.add(itemBoth);
@@ -91,105 +99,106 @@ public class BurpExtender implements IBurpExtender, IContextMenuFactory {
         return menuItems;
     }
 
-    private void handleAnonymize(IHttpRequestResponse messageInfo) {
-        try {
-            byte[] request = messageInfo.getRequest();
-            if (request == null) {
-                callbacks.printError("No request data available.");
-                return;
-            }
-
-            IHttpService service = messageInfo.getHttpService();
-            String originalHost = service != null ? service.getHost() : "unknown";
-            int port = service != null ? service.getPort() : 443;
-            String protocol = service != null ? service.getProtocol() : "https";
-
-            RequestAnonymizer anonymizer = new RequestAnonymizer(helpers, originalHost, port, protocol);
-            String anonymized = anonymizer.anonymizeRequest(request);
-
-            StringBuilder sb = new StringBuilder();
-            sb.append("REQUEST\n");
-            sb.append("------------\n");
-            sb.append(anonymized);
-
-            String result = sb.toString();
-            copyToClipboard(result);
-            callbacks.printOutput("Anonymized request copied to clipboard (" + result.length() + " chars).");
-
-        } catch (Exception ex) {
-            callbacks.printError("Error anonymizing request: " + ex.getMessage());
-            ex.printStackTrace(new java.io.PrintStream(callbacks.getStderr()));
-        }
+    @FunctionalInterface
+    private interface AnonymizationTask {
+        /** Returns the text to copy, or null if there was nothing to anonymize. */
+        String run();
     }
 
-    private void handleAnonymizeResponse(IHttpRequestResponse messageInfo) {
-        try {
-            byte[] response = messageInfo.getResponse();
-            if (response == null) {
-                callbacks.printError("No response data available.");
-                return;
+    /**
+     * Runs the anonymization pipeline on a background thread so Burp's UI stays
+     * responsive, then updates the clipboard on the Event Dispatch Thread.
+     * Must be called on the Event Dispatch Thread.
+     */
+    private void anonymizeAndCopy(String label, AnonymizationTask task) {
+        SwingWorker<String, Void> job = new SwingWorker<String, Void>() {
+            @Override
+            protected String doInBackground() {
+                return task.run();
             }
 
-            IHttpService service = messageInfo.getHttpService();
-            String originalHost = service != null ? service.getHost() : "unknown";
-            int port = service != null ? service.getPort() : 443;
-            String protocol = service != null ? service.getProtocol() : "https";
+            @Override
+            protected void done() {
+                // A newer copy action supersedes this one: never let a slow, older
+                // job overwrite the clipboard with a stale result.
+                if (currentJob != this) {
+                    return;
+                }
+                currentJob = null;
 
-            RequestAnonymizer anonymizer = new RequestAnonymizer(helpers, originalHost, port, protocol);
-            String anonymizedResponse = anonymizer.anonymizeResponse(response);
-
-            StringBuilder sb = new StringBuilder();
-            sb.append("RESPONSE\n");
-            sb.append("------------\n");
-            sb.append(anonymizedResponse);
-
-            String result = sb.toString();
-            copyToClipboard(result);
-            callbacks.printOutput("Anonymized response copied to clipboard (" + result.length() + " chars).");
-
-        } catch (Exception ex) {
-            callbacks.printError("Error anonymizing response: " + ex.getMessage());
-            ex.printStackTrace(new java.io.PrintStream(callbacks.getStderr()));
-        }
+                try {
+                    String result = get();
+                    if (result != null) {
+                        copyToClipboard(result);
+                        callbacks.printOutput("Anonymized " + label + " copied to clipboard (" + result.length() + " chars).");
+                    }
+                } catch (ExecutionException ex) {
+                    reportError(label, ex.getCause());
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                } catch (RuntimeException ex) {
+                    // e.g. IllegalStateException when the system clipboard is unavailable
+                    reportError(label, ex);
+                }
+            }
+        };
+        currentJob = job;
+        callbacks.printOutput("Anonymizing " + label + "...");
+        job.execute();
     }
 
-    private void handleAnonymizeBoth(IHttpRequestResponse messageInfo) {
-        try {
-            byte[] request = messageInfo.getRequest();
-            if (request == null) {
-                callbacks.printError("No request data available.");
-                return;
-            }
+    private void reportError(String label, Throwable error) {
+        callbacks.printError("Error anonymizing " + label + ": " + error);
+        error.printStackTrace(new java.io.PrintStream(callbacks.getStderr(), true));
+    }
 
-            IHttpService service = messageInfo.getHttpService();
-            String originalHost = service != null ? service.getHost() : "unknown";
-            int port = service != null ? service.getPort() : 443;
-            String protocol = service != null ? service.getProtocol() : "https";
+    private RequestAnonymizer createAnonymizer(IHttpRequestResponse messageInfo) {
+        IHttpService service = messageInfo.getHttpService();
+        String originalHost = service != null ? service.getHost() : "unknown";
+        int port = service != null ? service.getPort() : 443;
+        String protocol = service != null ? service.getProtocol() : "https";
+        return new RequestAnonymizer(helpers, originalHost, port, protocol);
+    }
 
-            RequestAnonymizer anonymizer = new RequestAnonymizer(helpers, originalHost, port, protocol);
-            String anonymizedRequest = anonymizer.anonymizeRequest(request);
+    // The build* methods below run on a background thread and must not touch Swing or the clipboard.
 
-            StringBuilder sb = new StringBuilder();
-            sb.append("REQUEST\n");
-            sb.append("--------------\n");
-            sb.append(anonymizedRequest);
-
-            byte[] response = messageInfo.getResponse();
-            if (response != null) {
-                String anonymizedResponse = anonymizer.anonymizeResponse(response);
-                sb.append("\n\n\nRESPONSE\n");
-                sb.append("--------------\n");
-                sb.append(anonymizedResponse);
-            }
-
-            String result = sb.toString();
-            copyToClipboard(result);
-            callbacks.printOutput("Anonymized request+response copied to clipboard (" + result.length() + " chars).");
-
-        } catch (Exception ex) {
-            callbacks.printError("Error anonymizing request+response: " + ex.getMessage());
-            ex.printStackTrace(new java.io.PrintStream(callbacks.getStderr()));
+    private String buildAnonymizedRequest(IHttpRequestResponse messageInfo) {
+        byte[] request = messageInfo.getRequest();
+        if (request == null) {
+            callbacks.printError("No request data available.");
+            return null;
         }
+        return "REQUEST\n------------\n" + createAnonymizer(messageInfo).anonymizeRequest(request);
+    }
+
+    private String buildAnonymizedResponse(IHttpRequestResponse messageInfo) {
+        byte[] response = messageInfo.getResponse();
+        if (response == null) {
+            callbacks.printError("No response data available.");
+            return null;
+        }
+        return "RESPONSE\n------------\n" + createAnonymizer(messageInfo).anonymizeResponse(response);
+    }
+
+    private String buildAnonymizedBoth(IHttpRequestResponse messageInfo) {
+        byte[] request = messageInfo.getRequest();
+        if (request == null) {
+            callbacks.printError("No request data available.");
+            return null;
+        }
+
+        // Same anonymizer for both, so placeholders stay consistent across request and response
+        RequestAnonymizer anonymizer = createAnonymizer(messageInfo);
+        StringBuilder sb = new StringBuilder();
+        sb.append("REQUEST\n--------------\n");
+        sb.append(anonymizer.anonymizeRequest(request));
+
+        byte[] response = messageInfo.getResponse();
+        if (response != null) {
+            sb.append("\n\n\nRESPONSE\n--------------\n");
+            sb.append(anonymizer.anonymizeResponse(response));
+        }
+        return sb.toString();
     }
 
     private void copyToClipboard(String text) {

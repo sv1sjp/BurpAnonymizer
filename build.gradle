@@ -3,7 +3,7 @@ plugins {
 }
 
 group = 'tuxhouse.eu'
-version = '1.0.3'
+version = '1.0.5'
 
 description = 'A Burp Suite extension that redacts PII, credentials, and other sensitive data from HTTP traffic with one click, enabling secure sharing of requests and responses in reports, team reviews, or AI workflows.'
 
@@ -29,7 +29,7 @@ jar {
         attributes(
             'Implementation-Title':   'Burp Anonymizer',
             'Implementation-Version': version,
-            'Implementation-Vendor':  'Dimitris Vagiakakos @sv1sjp'
+            'Implementation-Vendor':  'Dimitris Vagiakakos @sv1sjp - TuxHouse EU'
         )
     }
 }

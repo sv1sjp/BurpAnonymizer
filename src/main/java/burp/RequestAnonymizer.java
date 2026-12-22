@@ -8,7 +8,7 @@ import java.util.regex.*;
 /**
  * Burp Request Anonymizer - Core Anonymization Engine (v3)
  *
- * Developed by Dimitris Vagiakakos @sv1sjp
+ * Developed by Dimitris Vagiakakos @sv1sjp - TuxHouse EU
  * https://www.tuxhouse.eu
  * A Burp Suite extension that automatically redacts **PII, credentials, and sensitive identifiers** from HTTP traffic.   
 */
@@ -627,6 +627,36 @@ public class RequestAnonymizer {
     private static final Pattern LOOSE_PHONE_PATTERN = Pattern.compile(
         "\\b0{0,2}\\d{10,15}(?:x\\d{1,4})?\\b");
 
+    // Body-format patterns: compiled once at class load, not per invocation
+    private static final Pattern JSON_KEY_VALUE_PATTERN = Pattern.compile(
+        "\"([^\"]+)\"\\s*:\\s*(\"([^\"]*)\"|(-?\\d+\\.?\\d*)|true|false|null)",
+        Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern MULTIPART_FIELD_PATTERN = Pattern.compile(
+        "(Content-Disposition:\\s*form-data;\\s*name=\"([^\"]+)\"(?:;\\s*filename=\"([^\"]+)\")?[^\\r\\n]*(?:\\r?\\n[a-zA-Z0-9\\-]+:\\s*[^\\r\\n]*)*\\r?\\n\\r?\\n)(.*?)(?=\\r?\\n--|$)",
+        Pattern.DOTALL);
+
+    private static final Pattern MULTIPART_FILENAME_PATTERN = Pattern.compile(
+        "filename=\"[^\"]+\"");
+
+    private static final Pattern XML_ELEMENT_PATTERN = Pattern.compile(
+        "(<([^/?! \\t\\n\\r>]+)[^>]*>)(.*?)(</\\2>)",
+        Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+
+    /** One precompiled element pattern per entry in SENSITIVE_PARAMS (must be declared after it). */
+    private static final List<Pattern> SENSITIVE_XML_PATTERNS = buildSensitiveXmlPatterns();
+
+    private static List<Pattern> buildSensitiveXmlPatterns() {
+        List<Pattern> patterns = new ArrayList<>(SENSITIVE_PARAMS.size());
+        for (String param : SENSITIVE_PARAMS) {
+            String quoted = Pattern.quote(param);
+            patterns.add(Pattern.compile(
+                "(<" + quoted + "(?:\\s[^>]*)?>)(.*?)(</" + quoted + ">)",
+                Pattern.CASE_INSENSITIVE | Pattern.DOTALL));
+        }
+        return Collections.unmodifiableList(patterns);
+    }
+
 
     // ==================== CONSTRUCTOR ====================
 
@@ -1232,12 +1262,7 @@ public class RequestAnonymizer {
      * JSON body: redact values of sensitive keys.
      */
     private String anonymizeJsonBody(String body) {
-        Pattern jsonKeyValue = Pattern.compile(
-            "\"([^\"]+)\"\\s*:\\s*(\"([^\"]*)\"|(-?\\d+\\.?\\d*)|true|false|null)",
-            Pattern.CASE_INSENSITIVE
-        );
-
-        Matcher m = jsonKeyValue.matcher(body);
+        Matcher m = JSON_KEY_VALUE_PATTERN.matcher(body);
         StringBuffer sb = new StringBuffer();
         while (m.find()) {
             String key = m.group(1);
@@ -1283,19 +1308,14 @@ public class RequestAnonymizer {
      * Multipart body: find sensitive field names and redact their values.
      */
     private String anonymizeMultipartBody(String body) {
-        Pattern multipartField = Pattern.compile(
-            "(Content-Disposition:\\s*form-data;\\s*name=\"([^\"]+)\"(?:;\\s*filename=\"([^\"]+)\")?[^\\r\\n]*(?:\\r?\\n[a-zA-Z0-9\\-]+:\\s*[^\\r\\n]*)*\\r?\\n\\r?\\n)(.*?)(?=\\r?\\n--|$)",
-            Pattern.DOTALL
-        );
-
-        Matcher m = multipartField.matcher(body);
+        Matcher m = MULTIPART_FIELD_PATTERN.matcher(body);
         StringBuffer sb = new StringBuffer();
         while (m.find()) {
             String fieldName = m.group(2);
             String value = m.group(4);
             String headerPart = m.group(1);
             if (headerPart.contains("filename=\"")) {
-                headerPart = headerPart.replaceAll("filename=\"[^\"]+\"", "filename=\"REDACTED_FILENAME.ext\"");
+                headerPart = MULTIPART_FILENAME_PATTERN.matcher(headerPart).replaceAll("filename=\"REDACTED_FILENAME.ext\"");
             }
             String replacement = evaluateReplacement(fieldName, value);
             if (replacement != null) {
@@ -1312,11 +1332,7 @@ public class RequestAnonymizer {
      * XML body: redact content of sensitive element names.
      */
     private String anonymizeXmlBody(String body) {
-        Pattern anyTagPattern = Pattern.compile(
-            "(<([^/?! \\t\\n\\r>]+)[^>]*>)(.*?)(</\\2>)",
-            Pattern.CASE_INSENSITIVE | Pattern.DOTALL
-        );
-        Matcher m = anyTagPattern.matcher(body);
+        Matcher m = XML_ELEMENT_PATTERN.matcher(body);
         StringBuffer sb = new StringBuffer();
         while (m.find()) {
             String tagName = m.group(2);
@@ -1333,11 +1349,7 @@ public class RequestAnonymizer {
         m.appendTail(sb);
         body = sb.toString();
 
-        for (String param : SENSITIVE_PARAMS) {
-            Pattern xmlPattern = Pattern.compile(
-                "(<" + Pattern.quote(param) + "(?:\\s[^>]*)?>)(.*?)(</" + Pattern.quote(param) + ">)",
-                Pattern.CASE_INSENSITIVE | Pattern.DOTALL
-            );
+        for (Pattern xmlPattern : SENSITIVE_XML_PATTERNS) {
             body = xmlPattern.matcher(body).replaceAll("$1REDACTED_VALUE$3");
         }
         return body;
